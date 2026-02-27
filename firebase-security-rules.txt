@@ -1,0 +1,229 @@
+// Firebase Firestore Security Rules
+// Copy this to Firebase Console > Firestore > Rules
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ==================== HELPER FUNCTIONS ====================
+    
+    // Check if user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    // Check if user is admin
+    function isAdmin() {
+      return isAuthenticated() && 
+             exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    
+    // Check if user is the document owner
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    // Get user document
+    function getUser(userId) {
+      return get(/databases/$(database)/documents/users/$(userId)).data;
+    }
+    
+    // Get auction document
+    function getAuction(auctionId) {
+      return get(/databases/$(database)/documents/auctionItems/$(auctionId)).data;
+    }
+    
+    // ==================== USERS COLLECTION ====================
+    
+    match /users/{userId} {
+      // Users can read their own profile
+      allow read: if isOwner(userId);
+      
+      // Admins can read all user profiles
+      allow read: if isAdmin();
+      
+      // Users can update their own profile
+      allow update: if isOwner(userId) && 
+                       !request.resource.data.diff(resource.data).affectedKeys()
+                         .hasAny(['status', 'createdAt']);
+      
+      // Admins can update any user
+      allow update: if isAdmin();
+      
+      // Users can create their own profile (via signup)
+      allow create: if isAuthenticated() && 
+                       request.resource.data.id == request.auth.uid &&
+                       request.resource.data.status == 'active';
+      
+      // Admins can delete users
+      allow delete: if isAdmin();
+    }
+    
+    // ==================== AUCTION ITEMS COLLECTION ====================
+    
+    match /auctionItems/{auctionId} {
+      // Anyone can read active and ended auctions
+      allow read: if resource.data.status in ['active', 'ended'];
+      
+      // Admins can read disabled auctions
+      allow read: if isAdmin();
+      
+      // Only admins can create auctions
+      allow create: if isAdmin() && 
+                       request.resource.data.status == 'active' &&
+                       request.resource.data.currentPrice == request.resource.data.startingPrice &&
+                       request.resource.data.highestBidderId == 'None';
+      
+      // Only admins can update auction status
+      allow update: if isAdmin() && 
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['status', 'updatedAt']);
+      
+      // System can update bid information (via Cloud Functions)
+      allow update: if request.auth.uid == null && // Cloud Function call
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['currentPrice', 'highestBidderId', 'updatedAt']);
+      
+      // Only admins can delete auctions
+      allow delete: if isAdmin();
+      
+      // ==================== BIDS SUBCOLLECTION ====================
+      
+      match /bids/{bidId} {
+        // Anyone can read bids
+        allow read: if true;
+        
+        // Only authenticated users can create bids
+        allow create: if isAuthenticated() && 
+                         // Bid must be placed by the authenticated user
+                         request.resource.data.bidderId == request.auth.uid &&
+                         // Bid amount must be a positive number
+                         request.resource.data.bidAmount > 0 &&
+                         // Bid amount must be higher than current price
+                         request.resource.data.bidAmount > getAuction(auctionId).currentPrice &&
+                         // Auction must be active
+                         getAuction(auctionId).status == 'active' &&
+                         // Auction must not have ended
+                         request.time < getAuction(auctionId).endTime &&
+                         // Bid status must be pending initially
+                         request.resource.data.status == 'pending' &&
+                         // Timestamp must be current
+                         request.resource.data.timestamp == request.time;
+        
+        // Bids are immutable (cannot be updated)
+        allow update: if false;
+        
+        // Bids cannot be deleted
+        allow delete: if false;
+      }
+    }
+    
+    // ==================== WINNERS COLLECTION ====================
+    
+    match /winners/{winnerId} {
+      // Anyone can read winners
+      allow read: if true;
+      
+      // Only Cloud Functions can create winners
+      allow create: if request.auth.uid == null;
+      
+      // Winners cannot be updated or deleted
+      allow update: if false;
+      allow delete: if false;
+    }
+    
+    // ==================== ADMINS COLLECTION ====================
+    
+    match /admins/{adminId} {
+      // Admins can read their own profile
+      allow read: if isOwner(adminId);
+      
+      // Admins cannot be created via client (only via Cloud Function)
+      allow create: if false;
+      
+      // Admins cannot be updated or deleted via client
+      allow update: if false;
+      allow delete: if false;
+    }
+    
+    // ==================== NOTIFICATIONS COLLECTION ====================
+    
+    match /notifications/{notificationId} {
+      // Users can read their own notifications
+      allow read: if isAuthenticated() && 
+                     resource.data.userId == request.auth.uid;
+      
+      // Only Cloud Functions can create notifications
+      allow create: if request.auth.uid == null;
+      
+      // Users can update their own notifications (mark as read)
+      allow update: if isAuthenticated() && 
+                       resource.data.userId == request.auth.uid &&
+                       request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['read']);
+      
+      // Users can delete their own notifications
+      allow delete: if isAuthenticated() && 
+                       resource.data.userId == request.auth.uid;
+    }
+    
+    // ==================== DENY ALL OTHER PATHS ====================
+    
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
+// ==================== FIRESTORE INDEXES ====================
+// Create these composite indexes in Firebase Console
+
+// Index 1: auctionItems collection
+// Fields: status (Ascending), createdAt (Descending)
+// Collection: auctionItems
+
+// Index 2: auctionItems/bids subcollection
+// Fields: timestamp (Descending)
+// Collection: auctionItems/{auctionId}/bids
+
+// Index 3: winners collection
+// Fields: createdAt (Descending)
+// Collection: winners
+
+// Index 4: notifications collection
+// Fields: userId (Ascending), read (Ascending), createdAt (Descending)
+// Collection: notifications
+
+// ==================== SECURITY BEST PRACTICES ====================
+
+/*
+1. AUTHENTICATION:
+   - All write operations require authentication
+   - Bids can only be placed by authenticated users
+   - Users can only modify their own data
+
+2. AUTHORIZATION:
+   - Admins have elevated privileges
+   - Users cannot modify auction status
+   - Bids are immutable once created
+
+3. DATA VALIDATION:
+   - Bid amounts must be higher than current price
+   - Auctions must be active to accept bids
+   - Timestamps are server-generated
+
+4. RATE LIMITING:
+   - Consider implementing rate limiting in Cloud Functions
+   - Limit bids per user per minute
+   - Limit auction creation per admin per day
+
+5. MONITORING:
+   - Monitor failed write attempts
+   - Track bid conflicts
+   - Alert on suspicious activity
+
+6. COST OPTIMIZATION:
+   - Use composite indexes for common queries
+   - Implement pagination to reduce reads
+   - Cache frequently accessed data
+*/
